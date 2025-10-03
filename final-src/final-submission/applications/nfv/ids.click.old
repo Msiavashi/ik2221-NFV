@@ -1,0 +1,111 @@
+// IDS Click Configuration for IK2221
+// Ports
+define($PORT1 ids-eth1, $PORT2 ids-eth2, $PORT3 ids-eth3)
+
+Script(print "IDS running between SW2 ($PORT1) and LB1 ($PORT2), inspector at $PORT3")
+
+// Packet sources
+fd1 :: FromDevice($PORT1, SNIFFER false, METHOD LINUX, PROMISC true)
+fd2 :: FromDevice($PORT2, SNIFFER false, METHOD LINUX, PROMISC true)
+fd3 :: FromDevice($PORT3, SNIFFER false, METHOD LINUX, PROMISC true)
+
+// Packet sinks
+td1 :: Queue -> ToDevice($PORT1, METHOD LINUX)
+td2 :: Queue -> ToDevice($PORT2, METHOD LINUX)
+td3 :: Queue -> ToDevice($PORT3, METHOD LINUX)
+
+// Ethernet type classifier
+Classifier1, Classifier2 :: Classifier(
+    12/0806,    // ARP
+    12/0800,    // IP
+    -
+)
+
+// IP protocol classifier (ICMP, HTTP, other TCP, other IP)
+IPClassifier1 :: IPClassifier(
+    icmp,            // ICMP (ping)
+    tcp dst port 80, // HTTP (port 80)
+    tcp,             // Other TCP
+    -                // Other IP
+)
+
+// HTTP method classifier at payload start
+HTTPMethodClassifier :: Classifier(
+    0/47455420,         // GET
+    0/504F535420,       // POST
+    0/50555420,         // PUT
+    0/4845414420,       // HEAD
+    0/4F5054494F4E5320, // OPTIONS
+    0/44454C45544520,   // DELETE
+    0/545241434520,     // TRACE
+    0/434F4E4E45435420, // CONNECT
+    -                   // Unknown/malformed
+)
+
+// PUT payload attack signatures (match at start of payload)
+PUTClassifier :: Classifier(
+    0/636174202f6574632f706173737764, // cat /etc/passwd
+    0/636174202f7661722f6c6f672f,     // cat /var/log/
+    0/494e53455254,                   // INSERT
+    0/555044415445,                   // UPDATE
+    0/44454c455445,                   // DELETE
+    -,                                // Any other (clean) PUT
+)
+
+// Find HTTP header/body boundary
+search :: Search("\r\n\r\n")
+
+// ---- IDS PIPELINE ----
+// Traffic from SW2 (from users)
+fd1 -> Classifier1;
+Classifier1[0] -> td2; // ARP to lb1
+Classifier1[1] -> Strip(14) -> CheckIPHeader -> IPClassifier1;
+Classifier1[2] -> Discard;
+
+// ICMP (ping) passthrough
+IPClassifier1[0] -> Unstrip(14) -> td2;
+
+// HTTP detection (TCP dst port 80)
+IPClassifier1[1] -> StripIPHeader -> CheckTCPHeader -> StripTCPHeader
+    -> HTTPMethodClassifier;
+
+// --- HTTP Method Filtering ---
+// Redirect ALL except POST and clean PUT to inspector (td3)
+
+HTTPMethodClassifier[0] -> UnstripAnno() -> Unstrip(14) -> td3; // GET
+HTTPMethodClassifier[3] -> UnstripAnno() -> Unstrip(14) -> td3; // HEAD
+HTTPMethodClassifier[4] -> UnstripAnno() -> Unstrip(14) -> td3; // OPTIONS
+HTTPMethodClassifier[5] -> UnstripAnno() -> Unstrip(14) -> td3; // DELETE
+HTTPMethodClassifier[6] -> UnstripAnno() -> Unstrip(14) -> td3; // TRACE
+HTTPMethodClassifier[7] -> UnstripAnno() -> Unstrip(14) -> td3; // CONNECT
+HTTPMethodClassifier[8] -> UnstripAnno() -> Unstrip(14) -> td3; // Unknown/malformed
+
+// POST is allowed (forward to lb1)
+HTTPMethodClassifier[1] -> UnstripAnno() -> Unstrip(14) -> td2;
+
+// PUT: must check for code injection keywords in payload
+HTTPMethodClassifier[2] -> search;
+search[0] -> PUTClassifier;
+search[1] -> UnstripAnno() -> Unstrip(14) -> td3; // If header-body boundary not found, treat as suspicious
+
+PUTClassifier[0] -> UnstripAnno() -> Unstrip(14) -> td3; // cat /etc/passwd
+PUTClassifier[1] -> UnstripAnno() -> Unstrip(14) -> td3; // cat /var/log/
+PUTClassifier[2] -> UnstripAnno() -> Unstrip(14) -> td3; // INSERT
+PUTClassifier[3] -> UnstripAnno() -> Unstrip(14) -> td3; // UPDATE
+PUTClassifier[4] -> UnstripAnno() -> Unstrip(14) -> td3; // DELETE
+PUTClassifier[5] -> UnstripAnno() -> Unstrip(14) -> td2; // Clean PUT allowed
+
+// Other TCP (non-HTTP) passthrough
+IPClassifier1[2] -> Unstrip(14) -> td2;
+
+// Other IP (non-TCP/ICMP) passthrough
+IPClassifier1[3] -> Unstrip(14) -> td2;
+
+// === Reverse direction: traffic from LB1 (to users) ===
+fd2 -> Classifier2;
+Classifier2[0] -> td1;
+Classifier2[1] -> td1;
+Classifier2[2] -> Discard;
+
+// === Inspector link (return traffic is discarded) ===
+fd3 -> Discard;
